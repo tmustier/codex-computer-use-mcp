@@ -6,6 +6,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import type { DirectMethod, DirectToolArguments, JsonObject, JsonValue } from "./tools.ts";
+import { buildCuaReplCall, decodeCuaReplResult } from "./cua-repl.ts";
 import { PACKAGE_VERSION } from "./version.ts";
 
 const DEFAULT_CODEX_PATHS = [
@@ -17,6 +18,7 @@ const COMPUTER_USE_PLUGIN_ROOT =
 const COMPUTER_USE_APP_RELATIVE_PATH = "computer-use/Codex Computer Use.app";
 const CLIENT_RELATIVE_PATH = "Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient";
 const COMPUTER_USE_CLIENT_PATH = path.join(os.userInfo().homedir, ".codex", COMPUTER_USE_APP_RELATIVE_PATH, CLIENT_RELATIVE_PATH);
+const DEFAULT_CUA_NODE_PATH = "/Applications/ChatGPT.app/Contents/Resources/cua_node";
 const OPENAI_TEAM_ID = "2DC432GLL2";
 
 const jsonObjectSchema = z.record(z.string(), z.json());
@@ -153,6 +155,7 @@ export interface OfficialComputerUseClient {
 const pathConfigSchema = z.object({
 	codexPath: z.string().min(1).optional(),
 	computerUseAppPath: z.string().min(1).optional(),
+	cuaNodePath: z.string().min(1).optional(),
 });
 
 export type OfficialPathConfig = z.infer<typeof pathConfigSchema>;
@@ -172,7 +175,7 @@ export function readOfficialPathConfig(configPath: string): OfficialPathConfig {
 	}
 	const config = pathConfigSchema.safeParse(parsed);
 	if (!config.success) {
-		throw new BrokerVerificationError(`Computer Use config at ${configPath} must set "codexPath" and "computerUseAppPath", when present, to path strings`);
+		throw new BrokerVerificationError(`Computer Use config at ${configPath} must set "codexPath" and "computerUseAppPath", when present, to path strings; "cuaNodePath" must also be a path string`);
 	}
 	return config.data;
 }
@@ -263,10 +266,36 @@ export function resolveOfficialCodex(options: ResolveOfficialComputerUseClientOp
 	return codexPath;
 }
 
+export interface OfficialCuaRuntime {
+	root: string;
+	nodePath: string;
+	nodeReplPath: string;
+	launcherPath: string;
+}
+
+/** Verify the downloaded official execution runtime before starting any retained REPL. */
+export function resolveOfficialCuaRuntime(options: { configPath?: string; runtimeRoot?: string; runSync?: RunSync } = {}): OfficialCuaRuntime {
+	const config = options.configPath ? readOfficialPathConfig(options.configPath) : {};
+	const root = path.resolve(config.cuaNodePath ?? options.runtimeRoot ?? DEFAULT_CUA_NODE_PATH);
+	const nodePath = path.join(root, "bin/node");
+	const nodeReplPath = path.join(root, "bin/node_repl");
+	const launcherPath = path.join(root, "lib/node_modules/@oai/cua-repl/bin/cua-repl.mjs");
+	for (const file of [nodePath, nodeReplPath, launcherPath,
+		path.join(root, "lib/node_modules/@oai/cua/package.json"),
+		path.join(root, "lib/node_modules/@oai/sky/package.json")]) {
+		if (!existsSync(file)) throw notFoundError("Official cua_repl runtime", [file], "cuaNodePath", "Install ChatGPT's current Computer Use runtime.", options.configPath);
+		if (realpathSync(file) !== file) throw new BrokerVerificationError("Official cua_repl runtime path was not canonical");
+	}
+	verifySignedBinary(nodePath, options.runSync ?? productionRunSync);
+	verifySignedBinary(nodeReplPath, options.runSync ?? productionRunSync);
+	return { root, nodePath, nodeReplPath, launcherPath };
+}
+
 export function verifyOfficialDirectBroker(options: ResolveOfficialComputerUseClientOptions = {}) {
 	const runSync = options.runSync ?? productionRunSync;
 	const codexPath = resolveOfficialCodex({ ...options, runSync });
 	const client = resolveOfficialComputerUseClient({ ...options, runSync });
+	const runtime = resolveOfficialCuaRuntime({ configPath: options.configPath, runSync });
 	const version = runSync(codexPath, ["--version"]);
 	if (version.status !== 0 || !/^codex-cli\s+\d+\./.test((version.stdout ?? "").trim())) {
 		throw new BrokerVerificationError("Could not verify the app-bundled Codex app-server version");
@@ -276,7 +305,7 @@ export function verifyOfficialDirectBroker(options: ResolveOfficialComputerUseCl
 	if (build.status !== 0 || !clientBuild) {
 		throw new BrokerVerificationError("Could not verify the official Computer Use client build");
 	}
-	return { brokerVersion: (version.stdout ?? "").trim(), clientBuild, client, codexPath };
+	return { brokerVersion: (version.stdout ?? "").trim(), clientBuild, client, codexPath, runtime };
 }
 
 function buildBrokerEnv(codexHome: string, tempRoot: string): NodeJS.ProcessEnv {
@@ -300,8 +329,20 @@ function normalizeBrokerError(error: Error, stderr: string): Error {
 		: error;
 }
 
-export function buildDirectAppServerArgs(mcpCwd = COMPUTER_USE_PLUGIN_ROOT, clientPath = COMPUTER_USE_CLIENT_PATH): string[] {
-	const mcpTable = `{"computer-use" = { command = ${JSON.stringify(clientPath)}, args = ["mcp"], cwd = ${JSON.stringify(mcpCwd)}, enabled = true, startup_timeout_sec = 30, tool_timeout_sec = 120 }}`;
+export function buildDirectAppServerArgs(mcpCwd = COMPUTER_USE_PLUGIN_ROOT, clientPath = COMPUTER_USE_CLIENT_PATH, runtimeRoot = DEFAULT_CUA_NODE_PATH): string[] {
+	const modules = path.join(runtimeRoot, "lib/node_modules");
+	const runtimeEnv = {
+		CUA_REPL_NODE_REPL_PATH: path.join(runtimeRoot, "bin/node_repl"),
+		CUA_REPL_ENABLED_SURFACES: "computer",
+		NODE_REPL_NODE_PATH: path.join(runtimeRoot, "bin/node"),
+		NODE_REPL_NODE_MODULE_DIRS: modules,
+		NODE_REPL_TRUSTED_CODE_PATHS: modules,
+		SKY_CUA_SERVICE_PATH: path.resolve(clientPath, "../../../../../.."),
+		SKY_CUA_SERVICE_NATIVE_PIPE_PATH: path.join(os.userInfo().homedir, "Library/Group Containers/2DC432GLL2.com.openai.sky.CUAService/IPC/computeruse.sock"),
+		NODE_REPL_UNTRUSTED_ENV_ALLOWLIST: "SKY_CUA_SERVICE_PATH,SKY_CUA_SERVICE_NATIVE_PIPE_PATH",
+	};
+	const envTable = Object.entries(runtimeEnv).map(([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`).join(", ");
+	const mcpTable = `{"computer-use" = { command = ${JSON.stringify(path.join(runtimeRoot, "bin/node"))}, args = [${JSON.stringify(path.join(modules, "@oai/cua-repl/bin/cua-repl.mjs"))}], cwd = ${JSON.stringify(mcpCwd)}, env = { ${envTable} }, enabled = true, startup_timeout_sec = 30, tool_timeout_sec = 120 }}`;
 	const disabledProvider = '{ name = "Direct dispatch disabled provider", base_url = "http://127.0.0.1:9/v1", wire_api = "responses", request_max_retries = 0, stream_max_retries = 0, supports_websockets = false, requires_openai_auth = false }';
 	return [
 		"-c", 'model_provider="direct_disabled"',
@@ -502,7 +543,7 @@ export async function createOfficialDirectToolSession(
 	options: DirectBrokerOptions = {},
 ): Promise<OfficialDirectToolSession> {
 	const verification = options.skipSignatureVerification
-		? { brokerVersion: "test-app-server", clientBuild: "test-client", client: undefined, codexPath: undefined }
+		? { brokerVersion: "test-app-server", clientBuild: "test-client", client: undefined, codexPath: undefined, runtime: undefined }
 		: verifyOfficialDirectBroker({ configPath: options.configPath });
 	const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-direct-computer-use."));
 	const codexHome = path.join(tempRoot, "codex-home");
@@ -526,6 +567,7 @@ export async function createOfficialDirectToolSession(
 	let callActive = false;
 	let currentElicitation: DirectBrokerOptions["onElicitation"];
 	let currentElicitationCount = 0;
+	let setupAbortHandler: (() => void) | undefined;
 	const pending = new Map<string, { resolve(value: JsonValue): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
 	const rejectAll = (error: Error): void => {
 		for (const waiter of pending.values()) {
@@ -591,12 +633,13 @@ export async function createOfficialDirectToolSession(
 	};
 
 	try {
+		if (options.signal?.aborted) throw new Error("Direct Computer Use request cancelled");
 		const command = options.appServerCommand ?? verification.codexPath;
 		if (!command) throw new BrokerVerificationError("The Codex app-server was not verified");
 		let commandArgs = options.appServerArgs;
 		if (!commandArgs) {
 			if (!verification.client) throw new BrokerVerificationError("The official Computer Use client was not verified");
-			commandArgs = buildDirectAppServerArgs(workDir, verification.client.clientPath);
+			commandArgs = buildDirectAppServerArgs(workDir, verification.client.clientPath, verification.runtime?.root);
 		}
 		proc = spawn(command, commandArgs, {
 			cwd: workDir,
@@ -657,6 +700,13 @@ export async function createOfficialDirectToolSession(
 		const stdoutLines = createInterface({ input: proc.stdout, crlfDelay: Number.POSITIVE_INFINITY });
 		stdoutLines.on("line", processProtocolLine);
 
+		if (options.signal) {
+			setupAbortHandler = () => fail(new Error("Direct Computer Use request cancelled"));
+			if (options.signal.aborted) setupAbortHandler();
+			else options.signal.addEventListener("abort", setupAbortHandler, { once: true });
+		}
+		if (fatalError) throw fatalError;
+
 		await request("initialize", {
 			clientInfo: { name: "pi_direct_computer_use", title: "Pi Direct Computer Use", version: PACKAGE_VERSION },
 			capabilities: { mcpServerOpenaiFormElicitation: options.supportsOpenAiFormElicitation === true },
@@ -677,6 +727,8 @@ export async function createOfficialDirectToolSession(
 			}
 		}
 		throw new DirectBrokerCallError(primary.message, true, primary, { modelTurnsStarted, ephemeralThread, brokerVersion: verification.brokerVersion, clientBuild: verification.clientBuild });
+	} finally {
+		if (setupAbortHandler && options.signal) options.signal.removeEventListener("abort", setupAbortHandler);
 	}
 
 	return {
@@ -695,10 +747,11 @@ export async function createOfficialDirectToolSession(
 					else callOptions.signal.addEventListener("abort", abortHandler, { once: true });
 				}
 				if (fatalError) throw fatalError;
-				const raw = await request("mcpServer/tool/call", { threadId, server: "computer-use", tool: method, arguments: args }, callOptions.timeoutMs ?? 120_000);
+				const replCall = buildCuaReplCall(method, args);
+				const raw = await request("mcpServer/tool/call", { threadId, server: "computer-use", tool: "js", arguments: replCall.arguments }, callOptions.timeoutMs ?? 120_000);
 				directCalls = 1;
 				if (modelTurnsStarted !== 0) throw new BrokerVerificationError("Model-turn activity was observed during direct dispatch");
-				const result = directResultSchema.parse(raw);
+				const result = decodeCuaReplResult(method, replCall.marker, directResultSchema.parse(raw));
 				return {
 					content: result.content,
 					structuredContent: result.structuredContent,

@@ -3,7 +3,7 @@ import test from "node:test";
 import { z } from "zod";
 import { callOfficialDirectTool } from "../src/direct-broker.ts";
 
-test("official signed broker completes a real Computer Use call", async () => {
+test("official signed broker completes a real Computer Use call", { skip: process.env.COMPUTER_USE_LIVE_TEST !== "1" }, async () => {
 	const result = await callOfficialDirectTool("list_apps", {});
 	assert.equal(result.isError, false);
 	assert.equal(result.brokerCleanupVerified, true);

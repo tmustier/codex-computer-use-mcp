@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { resolveOfficialCodex, resolveOfficialComputerUseClient } from "../src/direct-broker.ts";
+import { resolveOfficialCodex, resolveOfficialComputerUseClient, resolveOfficialCuaRuntime } from "../src/direct-broker.ts";
 
 const CLIENT_RELATIVE_PATH = "Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient";
 
@@ -209,4 +209,30 @@ test("rejects a config file whose path is not a string", async () => {
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
+});
+
+async function makeRuntime(root: string) {
+	for (const relative of ["bin/node", "bin/node_repl", "lib/node_modules/@oai/cua-repl/bin/cua-repl.mjs", "lib/node_modules/@oai/cua/package.json", "lib/node_modules/@oai/sky/package.json"]) {
+		await makeExecutable(path.join(root, relative));
+	}
+}
+
+test("verifies both official cua_repl executables and the configured runtime layout", async () => {
+	const temp = await mkdtemp(path.join(os.tmpdir(), "cu-runtime-resolution."));
+	const root = realpathSync(temp);
+	try {
+		await makeRuntime(root);
+		const verified: string[] = [];
+		const configPath = path.join(root, "config.json");
+		await writeFile(configPath, JSON.stringify({ cuaNodePath: root }));
+		const runtime = resolveOfficialCuaRuntime({ configPath, runSync: (command, args) => {
+			if (args.includes("--verify")) verified.push(args.at(-1)!);
+			return signedBy()(command, args);
+		} });
+		assert.deepEqual(verified, [path.join(root, "bin/node"), path.join(root, "bin/node_repl")]);
+		assert.equal(runtime.launcherPath, path.join(root, "lib/node_modules/@oai/cua-repl/bin/cua-repl.mjs"));
+		assert.throws(() => resolveOfficialCuaRuntime({ runtimeRoot: root, runSync: signedBy("WRONG_TEAM") }), /not signed by the expected OpenAI team/);
+		await rm(path.join(root, "bin/node_repl"));
+		assert.throws(() => resolveOfficialCuaRuntime({ runtimeRoot: root, runSync: signedBy() }), /Official cua_repl runtime was not found.*cuaNodePath/);
+	} finally { await rm(root, { recursive: true, force: true }); }
 });

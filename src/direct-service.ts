@@ -161,6 +161,7 @@ interface DirectStatus extends JsonObject {
 	brokerError?: string;
 	brokerVersion?: string;
 	clientBuild?: string;
+	cuaNodePath?: string;
 	methods: DirectMethod[];
 }
 
@@ -177,6 +178,7 @@ export function getDirectStatus(stateRoot = defaultStateRoot()): DirectStatus {
 		status.brokerVerified = true;
 		status.brokerVersion = verification.brokerVersion;
 		status.clientBuild = verification.clientBuild;
+		status.cuaNodePath = verification.runtime.root;
 	} catch (error) {
 		status.brokerError = error instanceof Error ? error.message : String(error);
 	}

@@ -133,3 +133,23 @@ test("official tool errors remain errors without entering audit content", async 
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+
+test("numeric AX indices reach every compatible official method with opaque selectors and extra args intact", async () => {
+	const root = await mkdtemp(path.join(os.tmpdir(), "direct-service-numeric-index-test."));
+	const app = "/Applications/Notes — Beta.app";
+	const requests = [
+		{ method: "click", arguments: { app, element_index: 7, click_count: 2, futureOption: true } },
+		{ method: "perform_secondary_action", arguments: { app, element_index: 7, action: "AXShowMenu", futureOption: true } },
+		{ method: "set_value", arguments: { app, element_index: 7, value: "value", futureOption: true } },
+		{ method: "select_text", arguments: { app, element_index: 7, text: "target", selection: "cursor_before", futureOption: true } },
+		{ method: "scroll", arguments: { app, element_index: 7, direction: "down", pages: 0.5, futureOption: true } },
+	] as const;
+	try {
+		for (const request of requests) {
+			let observed: DirectToolArguments | undefined;
+			await executeDirectTool(request, deps(root, async (_method, args) => { observed = args; return brokerResult(); }));
+			assert.deepEqual(observed, request.arguments);
+		}
+	} finally { await rm(root, { recursive: true, force: true }); }
+});

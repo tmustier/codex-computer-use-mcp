@@ -40,7 +40,7 @@ const next = await sky.get_app_state({ app: "TextEdit" });
 emit(next.text);
 ```
 
-Only values passed to `emit(...)` or `emitImage(...)` are returned to Pi. `list_apps` returns the official text inventory produced by the app-server transport; unlike native `@oai/sky`, that transport does not provide the structured app array. `get_app_state` may return an accessibility-tree diff after the first inspection; pass `disableDiff: true` to request a fresh full tree. Screenshot payloads remain in the parent process and cross the code-worker boundary only as small opaque handles. Code runs in a worker so an unbounded loop can be terminated without freezing Pi; time spent inside an official Computer Use call does not count toward the code execution slice. If a later action fails, Pi still receives earlier emitted observations and the attempted method sequence.
+Only values passed to `emit(...)` or `emitImage(...)` are returned to Pi. `list_apps` returns the official app inventory rendered as JSON text; MCP also receives the native app array under `structuredContent.apps`. `get_app_state` may return an accessibility-tree diff after the first inspection; pass `disableDiff: true` to request a fresh full tree. Screenshot payloads remain in the parent process and cross the code-worker boundary only as small opaque handles. Code runs in a worker so an unbounded loop can be terminated without freezing Pi; time spent inside an official Computer Use call does not count toward the code execution slice. If a later action fails or the batch is cancelled, the executor preserves earlier emitted observations, attempted methods (`calls`) and successfully completed methods (`completedCalls`). Numeric accessibility indices and their legacy string form are both accepted.
 
 Use `/computer-use-status` to inspect the installed component and transport status.
 
@@ -80,7 +80,7 @@ Example Pi MCP configuration:
 
 The adapter has one mode. Pi exposes the ten official methods through the single `computer_use` code tool; MCP exposes them as ten typed methods. Both are available without wrapper permission prompts. It adds no app allowlist, action gate, intent classifier, selector rewrite or focus policy. App-server uses Codex Full access. The adapter forwards any elicitation that the official host still emits.
 
-Production calls require verified OpenAI-signed app-server and Computer Use binaries with Team ID `2DC432GLL2`. The adapter uses an isolated, credential-free app-server context. It rejects any model-turn activity. Calls after `get_app_state` reuse the signed session, preserving element identifiers and official app state.
+Production calls require verified OpenAI-signed app-server, Computer Use client, Node and NodeREPL binaries with Team ID `2DC432GLL2`. The app-server launches ChatGPT’s official `@oai/cua-repl`, whose retained `js` tool dispatches each selected method through `cua.computer` and the official trusted Sky service. The legacy `sky` facade is transport compatibility only; native app restrictions and platform permissions remain authoritative. The adapter uses an isolated, credential-free app-server context. It rejects any model-turn activity. Calls after `get_app_state` reuse the signed session and official REPL, preserving element identifiers and official app state. The adapter does not fabricate account, model or turn metadata. A native host requirement for authentic task context or live-preview lifecycle is not bypassed.
 
 Audit records contain bounded metadata. They exclude arguments, app content, screenshots, prompts and credentials. MCP and CLI state defaults to `~/.direct-computer-use`. Pi state defaults to `direct-computer-use` under the Pi agent directory. Set `CODEX_COMPUTER_USE_HOME` to override either default.
 
@@ -88,14 +88,17 @@ Audit records contain bounded metadata. They exclude arguments, app content, scr
 
 By default the adapter uses the Codex app-server at `/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`, falling back to `/Applications/ChatGPT.app/Contents/Resources/codex` on older ChatGPT builds. It uses the Computer Use app at `~/.codex/computer-use/Codex Computer Use.app`, falling back to the copy bundled in older ChatGPT builds.
 
-When ChatGPT is installed elsewhere or moves these files, set either path in `config.json` in the state directory:
+When ChatGPT is installed elsewhere or moves these files, set paths in `config.json` in the state directory:
 
 ```json
 {
   "codexPath": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-  "computerUseAppPath": "/Users/me/.codex/computer-use/Codex Computer Use.app"
+  "computerUseAppPath": "/Users/me/.codex/computer-use/Codex Computer Use.app",
+  "cuaNodePath": "/Applications/ChatGPT.app/Contents/Resources/cua_node"
 }
 ```
+
+The `cuaNodePath` directory must contain `bin/node`, `bin/node_repl` and the official `@oai/cua-repl`, `@oai/cua` and `@oai/sky` packages under `lib/node_modules`. Older ChatGPT builds without this runtime are unsupported.
 
 The adapter reads this file when it starts each Computer Use session, so changes apply without restarting Pi or the MCP server. Configured binaries must pass the same OpenAI signature and Team ID checks. When a component is missing, the error lists the paths checked and the config file to edit. `/computer-use-status` and `codex-computer-use-mcp --status` show the config path and the current error.
 
@@ -110,6 +113,8 @@ npm run check:pi
 npm test
 npm run build
 ```
+
+The default tests use isolated fixtures and do not perform GUI actions. Opt in to the signed native inventory test with `COMPUTER_USE_LIVE_TEST=1 npm test` only when no other live Computer Use task is running. Passing these checks is not end-to-end GUI acceptance: test actual Pi model prompts through the installed package and independently verify the resulting UI.
 
 ## License
 

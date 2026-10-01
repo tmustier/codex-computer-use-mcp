@@ -194,7 +194,7 @@ export default function directComputerUse(pi: ExtensionAPI) {
         ),
       });
       const rendered = await toPiContent(result.content);
-      const details: JsonObject = { calls: result.calls };
+      const details: JsonObject = { calls: result.calls, completedCalls: result.completedCalls };
       if (result.error) details.error = result.error;
       if (rendered.fullOutputPath) details.fullOutputPath = rendered.fullOutputPath;
       return { content: rendered.content, details };

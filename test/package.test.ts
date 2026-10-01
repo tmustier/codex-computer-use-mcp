@@ -36,6 +36,7 @@ test("packed package installs and starts from a plain npm consumer", async () =>
 			"README.md",
 			"SECURITY.md",
 			"dist/mcp-server.js",
+			"dist/cua-repl.js",
 			"dist/version.js",
 			"integrations/pi/index.ts",
 			"package.json",

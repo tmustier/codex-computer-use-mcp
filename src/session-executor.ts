@@ -84,6 +84,7 @@ export class DirectSessionExecutor {
 						callTool: async (directMethod, args, options) => {
 							this.session = await (this.dependencies.createSession ?? createOfficialDirectToolSession)({
 								supportsOpenAiFormElicitation: dependencies.supportsOpenAiFormElicitation === true,
+								signal: dependencies.signal,
 								configPath: pathConfigFile(dependencies.stateRoot ?? defaultStateRoot()),
 							});
 							return this.session.call(directMethod, args, options);

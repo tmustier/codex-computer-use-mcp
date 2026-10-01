@@ -20,25 +20,32 @@ import { createInterface } from "node:readline";
 const log=${JSON.stringify(log)}; const mode=process.argv[2]||"ok";
 const send=x=>process.stdout.write(JSON.stringify(x)+"\\n");
 const rl=createInterface({input:process.stdin});
-let pendingTool; let activeApp;
+let pendingTool; let pendingMarker; let activeApp;
+const reply=(id,marker,value)=>send({id,result:{content:[{type:"text",text:marker+JSON.stringify({value})}],isError:false}});
 if(mode==="child-hang"||mode==="orphan-exit"){const child=spawn(process.execPath,["-e","process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{detached:true,stdio:"ignore"});child.unref();appendFileSync(log,JSON.stringify({childPid:child.pid})+"\\n");if(mode==="orphan-exit")process.exit(0);}
 rl.on("line",line=>{const m=JSON.parse(line); appendFileSync(log,JSON.stringify({method:m.method,id:m.id,params:m.params,result:m.result,codexHome:process.env.CODEX_HOME,home:process.env.HOME,tmpdir:process.env.TMPDIR,hasOpenAIKey:Boolean(process.env.OPENAI_API_KEY)})+"\\n");
+ if(m.method==="initialize"&&mode==="initialize-hang") return;
  if(m.method==="initialize") return send({id:m.id,result:{userAgent:"fake",platformFamily:"unix",platformOs:"macos"}});
  if(m.method==="initialized") return;
  if(m.method==="thread/start"){send({id:m.id,result:{thread:{id:"thread-test"}}}); if(mode==="model-event")send({method:"turn/started",params:{}}); return;}
  if(m.method==="mcpServer/tool/call"){
+   if(m.params.tool!=="js") return send({id:m.id,error:{message:"Expected official cua_repl js tool"}});
+   const code=m.params.arguments.code;
+   const call=code.match(/cua\\.computer\\[("[^"]+")\\]\\(([^\\n]+)\\)/);
+   const tool=JSON.parse(call[1]); const args=JSON.parse(call[2]);
+   const marker=JSON.parse(code.match(/nodeRepl\\.write\\(("[^"]+")/)[1]);
    if(mode==="close-before-tool"){process.stdin.destroy();setTimeout(()=>process.exit(0),100);return;}
    if(mode==="hang"||mode==="child-hang") return;
    if(mode==="lease"){
-     if(m.params.tool==="get_app_state") activeApp=m.params.arguments.app;
-     else if(activeApp!==m.params.arguments.app) return send({id:m.id,result:{content:[{type:"text",text:"Computer Use is not active"}],isError:true}});
-     return send({id:m.id,result:{content:[{type:"text",text:m.params.tool+":"+activeApp}],isError:false}});
+     if(tool==="get_app_state") activeApp=args.app;
+     else if(activeApp!==args.app) return send({id:m.id,result:{content:[{type:"text",text:"Computer Use is not active"}],isError:true}});
+     return reply(m.id,marker,tool==="get_app_state"?{text:tool+":"+activeApp,screenshot:null}:tool+":"+activeApp);
    }
-   if(mode==="elicit"){pendingTool=m.id; return send({id:"elicitation-1",method:"mcpServer/elicitation/request",params:{mode:"form",message:"Choose access",serverName:"computer-use",requestedSchema:{type:"object",properties:{choice:{type:"string",enum:["allow","deny"]}},required:["choice"]},_meta:{source:"official-test"}}});}
-   if(mode==="late-model-event"){send({id:m.id,result:{content:[{type:"text",text:"direct-ok"}],isError:false}});return send({method:"turn/started",params:{late:true}});}
-   return send({id:m.id,result:{content:[{type:"text",text:"direct-ok"}],isError:false}});
+   if(mode==="elicit"){pendingTool=m.id; pendingMarker=marker; return send({id:"elicitation-1",method:"mcpServer/elicitation/request",params:{mode:"form",message:"Choose access",serverName:"computer-use",requestedSchema:{type:"object",properties:{choice:{type:"string",enum:["allow","deny"]}},required:["choice"]},_meta:{source:"official-test"}}});}
+   if(mode==="late-model-event"){reply(m.id,marker,"direct-ok");return send({method:"turn/started",params:{late:true}});}
+   return reply(m.id,marker,"direct-ok");
  }
- if(m.id==="elicitation-1"&&m.result){return send({id:pendingTool,result:{content:[{type:"text",text:"elicitation:"+JSON.stringify(m.result)}],isError:false}});}
+ if(m.id==="elicitation-1"&&m.result){return reply(pendingTool,pendingMarker,"elicitation:"+JSON.stringify(m.result));}
 });
 `, { mode: 0o700 });
 	return { script, log };
@@ -310,6 +317,24 @@ test("direct broker cancellation terminates the process group", async () => {
 		controller.abort();
 		await assert.rejects(promise, /cancelled/);
 		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.throws(() => process.kill(pid, 0));
+	} finally { await rm(root, { recursive: true, force: true }); }
+});
+
+
+test("cancellation interrupts retained REPL initialization and verifies owned-process cleanup", async () => {
+	const root = await mkdtemp(path.join(os.tmpdir(), "direct-broker-setup-cancel-test."));
+	try {
+		const { script, log } = await makeFake(root);
+		const controller = new AbortController();
+		let pid = 0;
+		const promise = createOfficialDirectToolSession({ ...options(script, "initialize-hang"), signal: controller.signal, onSpawn: (value) => { pid = value; } });
+		for (let attempt = 0; attempt < 100; attempt += 1) {
+			if ((await readFile(log, "utf8").catch(() => "")).includes('"method":"initialize"')) break;
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		controller.abort();
+		await assert.rejects(promise, (error: DirectBrokerCallError) => /cancelled/.test(error.message) && error.cleanupVerified);
 		assert.throws(() => process.kill(pid, 0));
 	} finally { await rm(root, { recursive: true, force: true }); }
 });

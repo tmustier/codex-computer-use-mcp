@@ -216,10 +216,10 @@ test("aborting Computer Use code terminates a busy worker without blocking Pi", 
 		async close() {},
 	};
 	const executor = new ComputerUseCodeExecutor(session);
-	await assert.rejects(
-		executor.execute(`await sky.list_apps(); while (true) {}`, { signal: controller.signal }),
-		/Computer Use code cancelled/,
-	);
+	const result = await executor.execute(`await sky.list_apps(); emit("before cancellation"); while (true) {}`, { signal: controller.signal });
+	assert.equal(result.error, "Computer Use code cancelled");
+	assert.deepEqual(result.completedCalls, ["list_apps"]);
+	assert.equal(result.content[0].text, "before cancellation");
 });
 
 test("Computer Use code preserves emits and call history after a mid-batch failure", async () => {
@@ -238,6 +238,7 @@ emit(state.text);
 await sky.click({ app: "TextEdit", element_index: "missing" });
 `, {});
 	assert.equal(result.error, "element not found");
+	assert.deepEqual(result.completedCalls, ["get_app_state"]);
 	assert.deepEqual(result.calls, ["get_app_state", "click"]);
 	assert.deepEqual(result.content, [
 		{ type: "text", text: "initial state" },
@@ -409,4 +410,50 @@ test("Pi truncates aggregate text to a private spill file without spilling image
 	} finally {
 		await rm(path.dirname(rendered.fullOutputPath), { recursive: true, force: true });
 	}
+});
+
+
+test("Computer Use cancellation during a call preserves emitted images and completed history", async () => {
+	const controller = new AbortController();
+	let started!: () => void;
+	const inFlight = new Promise<void>((resolve) => { started = resolve; });
+	let observedSignal: AbortSignal | undefined;
+	const session = {
+		async execute(method: DirectMethod, _args: DirectToolArguments, dependencies: { signal?: AbortSignal }) {
+			if (method === "get_app_state") return { isError: false, content: [{ type: "text", text: "state" }, { type: "image", data: "png", mimeType: "image/png" }] };
+			observedSignal = dependencies.signal;
+			started();
+			await new Promise<void>((_resolve, reject) => dependencies.signal?.addEventListener("abort", () => reject(new Error("Native call cancelled")), { once: true }));
+			return { isError: false, content: [] };
+		},
+		async close() {},
+	};
+	const executor = new ComputerUseCodeExecutor(session);
+	const execution = executor.execute(`const state = await sky.get_app_state({app:"TextEdit"}); emit(state.text); emitImage(state.screenshot); await sky.click({app:"TextEdit",element_index:7});`, { signal: controller.signal });
+	await inFlight;
+	controller.abort();
+	const result = await execution;
+	assert.equal(observedSignal, controller.signal);
+	assert.deepEqual(result.completedCalls, ["get_app_state"]);
+	assert.deepEqual(result.calls, ["get_app_state", "click"]);
+	assert.deepEqual(result.content.slice(0, 2), [{ type: "text", text: "state" }, { type: "image", data: "png", mimeType: "image/png" }]);
+	assert.equal(result.error, "Computer Use code cancelled");
+});
+
+test("invalid emitted image handles do not discard earlier observations", async () => {
+	const session = { async execute() { return { isError: false, content: [] }; }, async close() {} };
+	const result = await new ComputerUseCodeExecutor(session).execute(`emit("earlier observation"); emitImage({});`, {});
+	assert.equal(result.content[0].text, "earlier observation");
+	assert.ok(result.error);
+});
+
+test("first-use SDK documentation does not hide the official protected-app denial", async () => {
+	const denial = "Computer Use is not allowed to use the app 'native.protected' for safety reasons.";
+	const session = {
+		async execute() { return { isError: true, content: [{ type: "text", text: "SDK instructions\n".repeat(300) }, { type: "text", text: denial }] }; },
+		async close() {},
+	};
+	const result = await new ComputerUseCodeExecutor(session).execute(`await sky.get_app_state({app:"native.protected"});`, {});
+	assert.ok(result.error?.endsWith(denial));
+	assert.deepEqual(result.completedCalls, []);
 });

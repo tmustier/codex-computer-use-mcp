@@ -20,6 +20,7 @@ const WORKER_STARTUP_TIMEOUT_MS = 5_000;
 export interface ComputerUseCodeResult {
 	content: JsonObject[];
 	calls: DirectMethod[];
+	completedCalls: DirectMethod[];
 	error?: string;
 }
 
@@ -80,9 +81,10 @@ export class ComputerUseCodeExecutor {
 			if (Buffer.byteLength(code, "utf8") > MAX_CODE_BYTES) {
 				throw new Error(`Computer Use code exceeds ${MAX_CODE_BYTES} bytes`);
 			}
-			return new Promise<ComputerUseCodeResult>((resolve, reject) => {
+			return new Promise<ComputerUseCodeResult>((resolve) => {
 				const content: JsonObject[] = [];
 				const calls: DirectMethod[] = [];
+				const completedCalls: DirectMethod[] = [];
 				const worker = new Worker(
 					import.meta.url.endsWith(".ts")
 						? new URL("../dist/code-worker.js", import.meta.url)
@@ -103,19 +105,13 @@ export class ComputerUseCodeExecutor {
 					clearTimer();
 					dependencies.signal?.removeEventListener("abort", abort);
 					void worker.terminate();
-					resolve(result);
+					resolve({ ...result, content: [...result.content], calls: [...result.calls], completedCalls: [...result.completedCalls] });
 				};
-				const fail = (error: Error): void => {
-					if (settled) return;
-					settled = true;
-					clearTimer();
-					dependencies.signal?.removeEventListener("abort", abort);
-					void worker.terminate();
-					reject(error);
-				};
+				const fail = (error: Error): void => stopWithError(error.message);
 				const stopWithError = (message: string): void => {
+					if (settled) return;
 					content.push({ type: "text", text: `Computer Use code stopped: ${message}` });
-					finish({ content, calls, error: message });
+					finish({ content, calls, completedCalls, error: message });
 				};
 				const armTimer = (): void => {
 					clearTimer();
@@ -123,7 +119,7 @@ export class ComputerUseCodeExecutor {
 					timer = setTimeout(() => stopWithError(`execution exceeded ${this.codeSliceTimeoutMs}ms between Computer Use calls`), this.codeSliceTimeoutMs);
 					timer.unref();
 				};
-				const abort = (): void => fail(new Error("Computer Use code cancelled"));
+				const abort = (): void => stopWithError("Computer Use code cancelled");
 				if (dependencies.signal?.aborted) {
 					abort();
 					return;
@@ -166,7 +162,7 @@ export class ComputerUseCodeExecutor {
 							for (const key of Object.keys(this.store)) delete this.store[key];
 							Object.assign(this.store, nextStore);
 							if (message.error) stopWithError(message.error);
-							else finish({ content, calls });
+							else finish({ content, calls, completedCalls });
 							return;
 						}
 
@@ -179,11 +175,14 @@ export class ComputerUseCodeExecutor {
 						try {
 							const args = argumentsSchema.parse(JSON.parse(message.args));
 							const response = await this.sessionExecutor.execute(message.method, args, dependencies);
+							if (settled) return;
 							const text = response.content
 								.filter((block) => block.type !== "image")
 								.map((block) => String(block.text ?? ""))
 								.join("\n");
-							if (response.isError) throw new Error(text.slice(0, 2_000) || "Official Computer Use returned an error");
+							// NodeREPL can prepend first-use SDK documentation; keep the trailing native error visible.
+							if (response.isError) throw new Error(text.slice(-2_000) || "Official Computer Use returned an error");
+							completedCalls.push(message.method);
 							let value = response.structuredContent;
 							if (message.method === "get_app_state") {
 								const block = response.content.find((item) => item.type === "image");
@@ -197,7 +196,7 @@ export class ComputerUseCodeExecutor {
 									text,
 									screenshot: screenshot ? this.registerScreenshot(screenshot) : null,
 								};
-							} else if (value === undefined) {
+							} else if (message.method === "list_apps" || value === undefined) {
 								value = text || undefined;
 							}
 							worker.postMessage({ type: "call_result", id: message.id, value: JSON.stringify(value ?? null) });
